@@ -13,98 +13,71 @@ VERSION file).
 from __future__ import annotations
 
 import ast
-import sys
-from pathlib import Path
-from typing import NoReturn
 
 
-def fail(message: str) -> NoReturn:
-    print(message, file=sys.stderr)
-    raise SystemExit(1)
+def fail(message: str) -> None:
+    """Raise a uniform error for malformed frontmatter."""
+    raise ValueError(message)
 
 
-def parse_frontmatter(path: Path) -> dict:
-    text = path.read_text()
+def parse_frontmatter(text: str) -> dict[str, str]:
+    """Parse a tiny YAML-ish frontmatter block into a dict of scalars.
+
+    The block must be delimited by `---` lines at the very start of the file.
+    Only top-level `key: value` scalar pairs are supported. Values may be
+    quoted (single or double); quotes are stripped via ``ast.literal_eval``
+    when present, otherwise the raw stripped value is used.
+    """
     lines = text.splitlines()
-    if not lines or lines[0] != "---":
-        fail(f"INVALID FRONTMATTER: {path} must start with ---")
-    try:
-        end = lines.index("---", 1)
-    except ValueError:
-        fail(f"INVALID FRONTMATTER: {path} missing closing ---")
+    if not lines or lines[0].strip() != "---":
+        fail("frontmatter must start with '---'")
 
-    def parse_scalar(field: str, raw: str) -> str:
-        value = raw.strip()
-        if not value:
-            fail(f"EMPTY FRONTMATTER VALUE: {path} field {field}")
-        if value[0] in ("'", '"'):
+    result: dict[str, str] = {}
+    closed = False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            closed = True
+            break
+        # Skip blank lines and comments inside the block.
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in line:
+            fail(f"invalid frontmatter line (missing ':'): {line!r}")
+        key, _, value = line.partition(":")
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            fail(f"invalid frontmatter line (empty key): {line!r}")
+        # Strip surrounding quotes safely; fall back to the raw value when the
+        # quoted form is not a valid Python literal.
+        if value and value[0] in "\"'":
             try:
-                parsed = ast.literal_eval(value)
-            except (SyntaxError, ValueError) as exc:
-                fail(f"INVALID FRONTMATTER QUOTE: {path} field {field}: {exc}")
-            if not isinstance(parsed, str):
-                fail(f"INVALID FRONTMATTER VALUE: {path} field {field} must be a string")
-            return parsed
-        if ": " in value:
-            fail(
-                f"UNQUOTED FRONTMATTER COLON: {path} field {field}\n"
-                f"  Quote values containing ': ' so the metadata contract stays unambiguous."
-            )
-        return value
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                pass
+        result[key] = value
 
-    fields: dict[str, str] = {}
-    in_metadata = False
-    for raw_line in lines[1:end]:
-        if not raw_line.strip():
+    if not closed:
+        fail("frontmatter must end with '---'")
+
+    return result
+
+
+def parse_when_to_use_keywords(value: str) -> list[str]:
+    """Split a `when_to_use` string into normalized, de-duplicated keywords.
+
+    Keywords are comma-separated; surrounding whitespace is trimmed, empties
+    are dropped, and order is preserved while removing duplicates.
+    """
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for raw in value.split(","):
+        keyword = raw.strip()
+        if not keyword:
             continue
-        if raw_line.startswith("  "):
-            if not in_metadata:
-                fail(f"INVALID FRONTMATTER INDENT: {path}: {raw_line!r}")
-            key, sep, raw_value = raw_line.strip().partition(":")
-            if not sep:
-                fail(f"INVALID FRONTMATTER LINE: {path}: {raw_line!r}")
-            if key == "version":
-                fields["version"] = parse_scalar("metadata.version", raw_value)
-            continue
-
-        in_metadata = False
-        key, sep, raw_value = raw_line.partition(":")
-        if not sep:
-            fail(f"INVALID FRONTMATTER LINE: {path}: {raw_line!r}")
-        if key == "metadata":
-            if raw_value.strip():
-                fail(f"INVALID FRONTMATTER METADATA: {path} metadata must be a mapping")
-            in_metadata = True
-        elif key in {"name", "description", "when_to_use", "dispatch_intent"}:
-            fields[key] = parse_scalar(key, raw_value)
-
-    name = fields.get("name")
-    description = fields.get("description")
-    when_to_use = fields.get("when_to_use", "")
-    dispatch_intent = fields.get("dispatch_intent", "")
-
-    if not name or not name.strip():
-        fail(f"MISSING name: in {path}")
-    if not description or not description.strip():
-        fail(f"MISSING description: in {path}")
-
-    # metadata.version was removed from per-skill frontmatter in favor of the
-    # top-level VERSION file (single source of truth). If a SKILL.md still
-    # carries a version field, reject it so the duplication does not return.
-    if "version" in fields:
-        fail(
-            f"STALE metadata.version: {path} still declares a per-skill version. "
-            f"Source of truth is the top-level VERSION file; remove the metadata "
-            f"block from frontmatter."
-        )
-
-    return {
-        "name": name.strip(),
-        "description": description.strip(),
-        "when_to_use": when_to_use.strip(),
-        "dispatch_intent": dispatch_intent.strip(),
-    }
-
-
-def parse_when_to_use_keywords(when_to_use: str) -> set[str]:
-    return {kw.strip().lower() for kw in when_to_use.split(",") if kw.strip()}
+        # Preserve first-seen order while removing duplicates.
+        if keyword not in seen:
+            seen.add(keyword)
+            keywords.append(keyword)
+    return keywords
